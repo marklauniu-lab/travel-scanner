@@ -7,11 +7,14 @@ Live MCI flight deal scanner. Real Google Flights prices (via SerpApi), checked 
 | Tab | What it does | Searches used |
 |---|---|---|
 | Search | Round trip or one way, cheapest first, Book / Watch / Wait call, typical price range, price history | 1 (plus 1 per "Show return flights") |
+| Multi-city | One ticket, 2 to 5 legs (e.g. MCI → DEN → LAS → MCI). Search leg 1, pick a flight, the next leg loads. Price shown is the whole trip. Layover and LCC checks on every leg | 1 per leg |
 | Split | 4 one-way legs through a hub (default MIA), picks the cheapest pairing with a 3hr+ hub buffer, compares to the round trip | 4 |
 | Date Scan | Thu to Mon round trips 8, 9 and 10 weeks out, ranked by price | 3 |
 | CPP | (cash - award taxes) / points x 100 | 0 |
 | Rules | Standing rules and where each one is checked | 0 |
 | AI Hack | Claude analysis using the live results from this session | 0 SerpApi |
+
+The access code is entered once in a box at the top of the page (no browser pop-ups). A wrong code is cleared and asked for again.
 
 Repeat searches within an hour are free (cached by the server and by SerpApi). The header shows searches left this month.
 
@@ -22,6 +25,16 @@ Repeat searches within an hour are free (cached by the server and by SerpApi). T
 - Last flight of the day on a split domestic leg is flagged
 - LCCs (Frontier, Spirit, Arajet, Allegiant, Sun Country, Breeze, Avelo) get a bag policy warning
 - Domestic round trips under $200 per person get a deal badge and a BOOK call
+
+## Health check
+
+`GET /api/health` (public, uses no searches) tests the SerpApi key against SerpApi's free account endpoint:
+
+```json
+{ "ok": true, "serpapi": "ok", "ai": true, "locked": true }
+```
+
+`serpapi` is one of `ok`, `invalid key`, `out of searches`, `unreachable`, `not set`. `ok` is false unless it is `ok`. Cached for 5 minutes.
 
 ## Environment variables (set in Render, never in code)
 

@@ -140,8 +140,32 @@ function validate(q, needReturn) {
 }
 
 // ---------- Routes ----------
-app.get("/api/health", (req, res) => {
-  res.json({ ok: true, serpapi: !!SERPAPI_KEY, ai: !!ANTHROPIC_API_KEY, locked: !!ACCESS_CODE });
+// Live key check against SerpApi's account endpoint (free, does not use a search).
+// Cached 5 minutes so health pings don't hammer SerpApi.
+let healthCache = { t: 0, v: null };
+async function serpStatus() {
+  if (!SERPAPI_KEY) return "not set";
+  if (healthCache.v && Date.now() - healthCache.t < 5 * 60000) return healthCache.v;
+  let status;
+  try {
+    const url = new URL("/account.json", SERPAPI_BASE);
+    url.searchParams.set("api_key", SERPAPI_KEY);
+    const r = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+    const d = await r.json().catch(() => ({}));
+    if (d.error || r.status === 401) status = "invalid key";
+    else if ((d.plan_searches_left ?? d.total_searches_left) === 0) status = "out of searches";
+    else if (!r.ok) status = "unreachable";
+    else status = "ok";
+  } catch {
+    status = "unreachable";
+  }
+  healthCache = { t: Date.now(), v: status };
+  return status;
+}
+
+app.get("/api/health", async (req, res) => {
+  const serpapi = await serpStatus();
+  res.json({ ok: serpapi === "ok", serpapi, ai: !!ANTHROPIC_API_KEY, locked: !!ACCESS_CODE });
 });
 
 // Monthly quota (SerpApi account endpoint does not count against searches)
@@ -199,6 +223,37 @@ app.get("/api/returns", async (req, res) => {
       type: 1,
       adults: 1,
       departure_token: req.query.token,
+    });
+    res.json({ ...normalize(data), cached });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Multi-city (one ticket, 2 to 5 legs). 1 search credit per leg step.
+// Step 1: send legs only. Each next leg: send the same legs plus the chosen flight's token.
+app.get("/api/multi", async (req, res) => {
+  try {
+    let legs;
+    try { legs = JSON.parse(String(req.query.legs || "")); } catch { throw new Error("Legs are not valid."); }
+    if (!Array.isArray(legs) || legs.length < 2 || legs.length > 5) throw new Error("Multi-city needs 2 to 5 legs.");
+    let prev = "";
+    const clean = legs.map((l, i) => {
+      const from = String(l.from || "").toUpperCase(), to = String(l.to || "").toUpperCase(), date = String(l.date || "");
+      if (!IATA.test(from) || !IATA.test(to)) throw new Error(`Leg ${i + 1}: use 3-letter airport codes.`);
+      if (from === to) throw new Error(`Leg ${i + 1}: origin and destination are the same.`);
+      if (!DATE.test(date)) throw new Error(`Leg ${i + 1}: pick a date.`);
+      if (prev && date < prev) throw new Error(`Leg ${i + 1} is dated before leg ${i}.`);
+      prev = date;
+      return { departure_id: from, arrival_id: to, date };
+    });
+    const { data, cached } = await serp({
+      type: 3,
+      multi_city_json: JSON.stringify(clean),
+      adults: 1,
+      stops: ["0", "1", "2", "3"].includes(req.query.stops) ? req.query.stops : undefined,
+      departure_token: req.query.token || undefined,
+      show_hidden: "true",
     });
     res.json({ ...normalize(data), cached });
   } catch (e) {

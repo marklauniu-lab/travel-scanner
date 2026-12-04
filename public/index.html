@@ -98,6 +98,12 @@
   .tab-panel.active { display: block; }
   .returns { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.06); }
   .muted { color: #7B8BA0; font-size: 12px; }
+  .leg-row { display: grid; grid-template-columns: 22px 1fr 1fr 1.3fr 28px; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .leg-num { font-size: 12px; font-weight: 800; color: #4A9EFF; text-align: center; }
+  .leg-row .input-airport { font-size: 16px; padding: 8px 6px; }
+  .leg-x { background: none; border: none; color: #7B8BA0; font-size: 16px; cursor: pointer; }
+  .leg-x:disabled { opacity: 0.2; cursor: default; }
+  .btn-pick { background: #10B981; color: #fff; border-color: transparent; }
 </style>
 </head>
 <body>
@@ -116,6 +122,14 @@
 
 <div class="wrap">
 <div class="config">
+  <div class="card" id="lock-card" style="display:none;border-color:#F59E0B">
+    <div class="field-label" style="color:#F59E0B">ACCESS CODE</div>
+    <div class="muted" id="lock-msg" style="margin-bottom:8px">Enter your access code to unlock searches.</div>
+    <form onsubmit="submitCode(event)" style="display:flex;gap:8px">
+      <input type="password" id="lock-input" autocomplete="current-password" style="font-size:16px" />
+      <button class="chip on" type="submit" style="flex-shrink:0">Unlock</button>
+    </form>
+  </div>
   <div class="card">
     <div class="grid-2">
       <div><div class="field-label">FROM</div><input class="input-airport" type="text" id="origin" value="MCI" maxlength="3" autocomplete="off" /></div>
@@ -138,6 +152,7 @@
 
 <div class="tabs" role="tablist">
   <button class="tab active" data-tab="search" onclick="switchTab('search', this)">✈ Search</button>
+  <button class="tab" data-tab="multi" onclick="switchTab('multi', this)">🧭 Multi-city</button>
   <button class="tab" data-tab="split" onclick="switchTab('split', this)">✂ Split</button>
   <button class="tab" data-tab="dates" onclick="switchTab('dates', this)">📅 Date Scan</button>
   <button class="tab" data-tab="cpp" onclick="switchTab('cpp', this)">📊 CPP</button>
@@ -154,6 +169,24 @@
     <div id="search-verdict"></div>
     <div id="search-results"></div>
     <div id="search-empty" class="empty"><div class="empty-icon">✈</div><div class="empty-title">Hit Search to pull live prices</div><div class="empty-sub">Real Google Flights fares, checked against your rules</div></div>
+  </div>
+
+  <!-- MULTI-CITY -->
+  <div id="tab-multi" class="tab-panel">
+    <div class="card">
+      <div class="field-label">LEGS · ONE TICKET</div>
+      <div id="multi-legs"></div>
+      <div style="display:flex;gap:8px">
+        <button class="btn-small" id="btn-add-leg" onclick="addLeg()">+ Add leg</button>
+        <button class="btn-small" onclick="resetLegs()">Reset to trip above</button>
+      </div>
+    </div>
+    <button class="btn-primary" id="btn-multi" onclick="searchMulti()">Search Multi-city</button>
+    <div class="cost-note" id="multi-cost">Uses 1 search per leg. Pick a flight on each leg to load the next.</div>
+    <div id="multi-error" class="alert alert-error" style="display:none"></div>
+    <div id="multi-verdict"></div>
+    <div id="multi-picked"></div>
+    <div id="multi-results"></div>
   </div>
 
   <!-- SPLIT -->
@@ -238,7 +271,7 @@
   const LCC = ["Frontier", "Spirit", "Arajet", "Allegiant", "Sun Country", "Breeze", "Avelo"];
 
   let tripType = 1, nonstop = false;
-  let last = { search: null, split: null, dates: null };
+  let last = { search: null, split: null, dates: null, multi: null };
 
   // ---------- Helpers ----------
   const $ = (id) => document.getElementById(id);
@@ -263,13 +296,37 @@
   function getAccessCode() { try { return localStorage.getItem("ths_code") || ""; } catch { return ""; } }
   function setAccessCode(c) { try { localStorage.setItem("ths_code", c); } catch {} }
 
-  async function api(path, opts = {}, retried = false) {
-    const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), "x-access-code": getAccessCode() } });
+  // Access code: one on-page box, shared by every request waiting on it (no browser pop-ups)
+  let codeWaiter = null, codeResolve = null;
+  function waitForCode(msg) {
+    $("lock-msg").textContent = msg;
+    $("lock-card").style.display = "block";
+    if (!codeWaiter) codeWaiter = new Promise((r) => (codeResolve = r));
+    setTimeout(() => $("lock-input").focus(), 0);
+    return codeWaiter;
+  }
+  function submitCode(e) {
+    e.preventDefault();
+    const code = $("lock-input").value.trim();
+    if (!code) return;
+    setAccessCode(code);
+    $("lock-input").value = "";
+    $("lock-card").style.display = "none";
+    const r = codeResolve; codeWaiter = codeResolve = null;
+    if (r) r();
+  }
+
+  async function api(path, opts = {}, tries = 0) {
+    const sent = getAccessCode();
+    const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), "x-access-code": sent } });
     let data = {};
     try { data = await res.json(); } catch {}
-    if (res.status === 401 && data.needsCode && !retried) {
-      const code = prompt("Access code:");
-      if (code) { setAccessCode(code); return api(path, opts, true); }
+    if (res.status === 401 && data.needsCode && tries < 3) {
+      const now = getAccessCode();
+      if (now && now !== sent) return api(path, opts, tries + 1); // a new code was entered meanwhile
+      if (sent) setAccessCode("");
+      await waitForCode(sent ? "That code didn't work. Try again." : "Enter your access code to unlock searches.");
+      return api(path, opts, tries + 1);
     }
     if (!res.ok || data.error) throw new Error(data.error || `Request failed (${res.status})`);
     if (data.cached === false) countSearch();
@@ -301,6 +358,8 @@
     $("tab-" + tab).classList.add("active");
     btn.classList.add("active");
     syncLabels();
+    // Prefill multi-city from the trip above if nothing has been entered or searched yet
+    if (tab === "multi" && !multi.steps.length && !multi.legs[0]?.to && trip().to) resetLegs();
   }
   function setTripType(t) {
     tripType = t;
@@ -378,12 +437,13 @@
     const flights = it.segments.map((s) => `${esc(s.airline)} ${esc(s.flightNumber || "")}`).join(" · ");
     const retBtn = opts.returnable && it.departureToken
       ? `<button class="btn-small" onclick="loadReturns(this, ${opts.index})">Show return flights · 1 search</button><div class="returns" style="display:none"></div>` : "";
+    const action = opts.actionHtml || "";
     return `<div class="flight-card ${bad ? "bad" : ""}"><div class="flight-header"><div style="flex:1">
       ${opts.title ? `<div class="section-label" style="margin:0 0 6px">${esc(opts.title)}</div>` : ""}
       <div class="flight-route">${esc(route)}</div>
       <div class="flight-meta">${esc(fmtDay(it.departTime.slice(0, 10)))} · ${esc(fmtTime(it.departTime))} → ${esc(fmtTime(it.arriveTime))}${dayShift(it.departTime, it.arriveTime)} · ${stops} · ${fmtDur(it.totalDuration)}</div>
       <div class="flight-carrier">${flights}</div>
-    </div><div class="flight-price"><div class="price-per">${money(it.price)}</div><div class="price-label">${label}</div>${total}</div></div>${badges}${retBtn}</div>`;
+    </div><div class="flight-price"><div class="price-per">${money(it.price)}</div><div class="price-label">${label}</div>${total}</div></div>${badges}${retBtn}${action}</div>`;
   }
 
   // ---------- Book vs Wait ----------
@@ -468,6 +528,144 @@
       btn.style.display = "none";
     } catch (e) { btn.disabled = false; btn.textContent = "Retry return flights"; box.style.display = "block"; box.innerHTML = `<div class="alert alert-error">⚠ ${esc(e.message)}</div>`; }
     loadUsage();
+  }
+
+  // ---------- Multi-city (one ticket) ----------
+  // Google prices multi-city as one ticket. Each step shows the whole-trip price for that choice;
+  // picking a flight returns a token that loads the next leg. 1 search per leg.
+  const multi = { legs: [], steps: [], picks: [] };
+  const dayPlus = (s, n) => ymd(plusDays(new Date(s + "T12:00:00"), n));
+
+  function resetLegs() {
+    const t = trip();
+    const start = t.depart || ymd(thursdayWeeksOut(8));
+    const end = t.ret && t.ret >= start ? t.ret : dayPlus(start, 6);
+    const mid = dayPlus(start, 3) <= end ? dayPlus(start, 3) : start;
+    multi.legs = [
+      { from: t.from || "MCI", to: t.to || "", date: start },
+      { from: t.to || "", to: "", date: mid },
+      { from: "", to: t.from || "MCI", date: end },
+    ];
+    clearMulti(); renderLegs();
+  }
+  function renderLegs() {
+    const n = multi.legs.length;
+    $("multi-legs").innerHTML = multi.legs.map((l, i) => `<div class="leg-row">
+      <div class="leg-num">${i + 1}</div>
+      <input class="input-airport" type="text" maxlength="3" placeholder="FROM" value="${esc(l.from)}" data-i="${i}" data-f="from" autocomplete="off" />
+      <input class="input-airport" type="text" maxlength="3" placeholder="TO" value="${esc(l.to)}" data-i="${i}" data-f="to" autocomplete="off" />
+      <input class="input-date" type="date" value="${esc(l.date)}" min="${ymd(new Date())}" data-i="${i}" data-f="date" />
+      <button class="leg-x" onclick="removeLeg(${i})" ${n <= 2 ? "disabled" : ""} aria-label="Remove leg ${i + 1}">✕</button></div>`).join("");
+    $("btn-add-leg").disabled = n >= 5;
+    $("multi-cost").textContent = `Uses ${n} searches (1 per leg). Pick a flight on each leg to load the next.`;
+    $("multi-legs").querySelectorAll("input").forEach((inp) => inp.addEventListener("input", onLegInput));
+  }
+  function onLegInput(e) {
+    const i = +e.target.dataset.i, f = e.target.dataset.f, v = f === "date" ? e.target.value : e.target.value.trim().toUpperCase();
+    const old = multi.legs[i][f];
+    multi.legs[i][f] = v;
+    // Chain: a leg's TO fills the next leg's FROM if it was blank or matched the old value
+    const next = multi.legs[i + 1];
+    if (f === "to" && next && (!next.from || next.from === old)) {
+      next.from = v;
+      const el = $("multi-legs").querySelector(`input[data-i="${i + 1}"][data-f="from"]`);
+      if (el) el.value = v;
+    }
+    clearMulti();
+  }
+  function addLeg() {
+    const L = multi.legs; if (L.length >= 5) return;
+    const prev = L[L.length - 2];
+    L.splice(L.length - 1, 0, { from: prev.to, to: "", date: prev.date });
+    L[L.length - 1].from = "";
+    clearMulti(); renderLegs();
+  }
+  function removeLeg(i) {
+    if (multi.legs.length <= 2) return;
+    multi.legs.splice(i, 1); clearMulti(); renderLegs();
+  }
+  function clearMulti() {
+    multi.steps = []; multi.picks = []; last.multi = null;
+    ["multi-verdict", "multi-picked", "multi-results"].forEach((id) => ($(id).innerHTML = ""));
+    $("multi-error").style.display = "none";
+  }
+  function checkLegs() {
+    let prev = "";
+    for (const [i, l] of multi.legs.entries()) {
+      if (!/^[A-Z]{3}$/.test(l.from) || !/^[A-Z]{3}$/.test(l.to)) return `Leg ${i + 1}: enter 3-letter airport codes.`;
+      if (l.from === l.to) return `Leg ${i + 1}: From and To are the same.`;
+      if (!l.date) return `Leg ${i + 1}: pick a date.`;
+      if (prev && l.date < prev) return `Leg ${i + 1} is dated before leg ${i}.`;
+      prev = l.date;
+    }
+    return null;
+  }
+  function multiError(msg) { const el = $("multi-error"); el.textContent = "⚠ " + msg; el.style.display = "block"; }
+
+  async function searchMulti() {
+    clearMulti();
+    const err = checkLegs(); if (err) return multiError(err);
+    await loadStep(0, null);
+  }
+  async function loadStep(i, token) {
+    const btn = $("btn-multi"), L = multi.legs[i];
+    btn.disabled = true; btn.textContent = `Loading leg ${i + 1} · ${L.from} → ${L.to}...`;
+    $("multi-error").style.display = "none";
+    try {
+      const q = new URLSearchParams({ legs: JSON.stringify(multi.legs.map(({ from, to, date }) => ({ from, to, date }))) });
+      if (nonstop) q.set("stops", "1");
+      if (token) q.set("token", token);
+      const r = await api("/api/multi?" + q);
+      if (!r.itineraries.length) throw new Error(`No flights came back for leg ${i + 1} (${L.from} → ${L.to}). Try other dates${token ? " or change the previous pick" : ""}.`);
+      r._token = token;
+      multi.steps[i] = r;
+    } catch (e) { multiError(e.message); }
+    btn.disabled = false; btn.textContent = "Search Multi-city";
+    renderMulti(); loadUsage();
+  }
+  async function pickFlight(idx) {
+    const i = multi.picks.length, it = multi.steps[i]?.itineraries[idx];
+    if (!it) return;
+    multi.picks.push(it);
+    const n = multi.picks.length;
+    if (n < multi.legs.length && multi.steps[n]?._token !== it.departureToken) await loadStep(n, it.departureToken);
+    else renderMulti();
+  }
+  function changeLeg(i) { multi.picks.length = i; last.multi = null; $("multi-verdict").innerHTML = ""; renderMulti(); }
+
+  function renderMulti() {
+    const pax = trip().pax, legs = multi.legs, picks = multi.picks;
+    $("multi-picked").innerHTML = picks.length ? '<div class="section-label">Your picks</div>' + picks.map((it, i) =>
+      flightCard(it, pax, { title: `Leg ${i + 1} · ${legs[i].from} → ${legs[i].to} · picked`, oneWay: true, priceLabel: "total at this step",
+        actionHtml: `<button class="btn-small" onclick="changeLeg(${i})">Change this leg</button>` })).join("") : "";
+    if (picks.length === legs.length) { $("multi-results").innerHTML = ""; return multiVerdict(); }
+    $("multi-verdict").innerHTML = "";
+    const i = picks.length, r = multi.steps[i];
+    if (!r || (i > 0 && r._token !== picks[i - 1].departureToken)) { $("multi-results").innerHTML = ""; return; }
+    const isLast = i === legs.length - 1;
+    $("multi-results").innerHTML = `<div class="section-label">Leg ${i + 1} of ${legs.length} · ${esc(legs[i].from)} → ${esc(legs[i].to)} · price is the whole trip</div>` +
+      r.itineraries.slice(0, 8).map((it, k) => flightCard(it, pax, { oneWay: true, priceLabel: "trip total pp",
+        actionHtml: isLast || it.departureToken
+          ? `<button class="btn-small btn-pick" onclick="pickFlight(${k})">${isLast ? "Pick · finish trip" : `Pick · load leg ${i + 2} (1 search)`}</button>`
+          : '<div class="muted" style="margin-top:8px">Google can\'t continue the trip from this flight.</div>' })).join("");
+  }
+  function multiVerdict() {
+    const pax = trip().pax, picks = multi.picks, legs = multi.legs, lastStep = multi.steps[legs.length - 1];
+    const total = picks[picks.length - 1].price;
+    const unsafe = picks.filter((it) => !layoversOk(it)).length;
+    const lcc = picks.some((it) => it.airlines.some((a) => LCC.some((x) => a.toLowerCase().includes(x.toLowerCase()))));
+    const chain = legs.map((l) => l.from).concat(legs[legs.length - 1].to).join(" → ");
+    last.multi = { legs: legs.map((l) => ({ ...l })), total, picks: picks.slice() };
+    if (!$("cashPrice").value) $("cashPrice").value = Math.round(total);
+    const color = unsafe ? "#EF4444" : "#10B981";
+    const link = lastStep?.googleUrl ? `<div style="margin-top:12px;font-size:12px"><a href="${esc(lastStep.googleUrl)}" target="_blank" rel="noopener">Open in Google Flights ↗</a></div>` : "";
+    $("multi-verdict").innerHTML = `<div class="verdict card" style="border:1px solid ${color}55">
+      <div class="verdict-label">Multi-city · ${esc(chain)} · ${pax} pax</div>
+      <div class="verdict-amount" style="color:#4A9EFF">${money(total * pax)}</div>
+      <div class="verdict-sub">${money(total)} per person · one ticket, all ${legs.length} legs</div>
+      <div class="verdict-result" style="color:${color}">${unsafe ? `⚠ ${unsafe} leg${unsafe > 1 ? "s" : ""} with a layover under your minimum` : "✓ All layovers pass your rules"}</div>
+      ${lcc ? '<div class="muted" style="margin-top:6px">🧳 Includes an LCC: confirm bag policy</div>' : ""}${link}
+    </div>`;
   }
 
   // ---------- Split ticket ----------
@@ -595,6 +793,7 @@
       s.itineraries.slice(0, 4).forEach((it, i) => lines.push(`Option ${i + 1}: $${it.price}, ${it.airlines.join("/")}, ${it.stops} stop(s), ${fmtDur(it.totalDuration)}, layovers: ${it.layovers.map((l) => l.airport + " " + l.minutes + "m").join(", ") || "none"}.`));
     } else lines.push("No live search has been run yet.");
     if (last.split) lines.push(`Split ticket via ${last.split.hub}: $${Math.round(last.split.perPerson)} per person total for 4 legs; hub buffers ${last.split.outPair.gap}m out, ${last.split.backPair.gap}m back.`);
+    if (last.multi) lines.push(`Multi-city one ticket: ${last.multi.legs.map((l) => `${l.from}-${l.to} ${l.date}`).join(", ")}. Total $${last.multi.total} per person. Picked flights: ${last.multi.picks.map((it, i) => `leg ${i + 1} ${it.airlines.join("/")} ${it.stops} stop(s), layovers ${it.layovers.map((l) => l.airport + " " + l.minutes + "m").join(", ") || "none"}`).join("; ")}.`);
     if (last.dates) lines.push("Thu-Mon date scan: " + last.dates.results.map((r) => `${r.depart}: ${r.price != null ? "$" + r.price : "n/a"}`).join("; ") + ".");
     return lines.join("\n");
   }
@@ -619,6 +818,7 @@
     ["origin", "destination", "hub", "departDate"].forEach((id) => $(id).addEventListener("input", syncLabels));
     $("aiQuery").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); askAI(); } });
     syncLabels();
+    resetLegs();
     loadUsage();
   })();
 </script>
